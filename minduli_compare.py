@@ -21,6 +21,9 @@ import minduli_setting as m
 torch.set_num_threads(1)
 SCALE = np.array([100_000.0]*3 + [5.0]*3)
 DEV_SCALE = np.array([15_000.0]*3 + [1.0]*3)
+# A 1 m position error or a 0.01 m/s velocity error contributes one unit.
+TERMINAL_POSITION_WEIGHT = 1.0
+TERMINAL_VELOCITY_WEIGHT = 10_000.0
 
 
 def cw(dt):
@@ -285,9 +288,14 @@ def episode_replan(policy, data, i, stochastic=False, error=None):
     records = []
     if stochastic:
         costs, _, _ = m.maneuver_costs(start, times, applied_burns[None])
-        # One policy action proposes the whole plan, so the reward sums all
-        # maneuver costs without discounting between burns.
-        records.append((obs, raw.astype(np.float32), logp, value, -float(costs.sum())))
+        goal = m.to_eci(m.GOAL, times[-1])
+        position_error = x[:3] - goal[:3]
+        velocity_error = x[3:] - goal[3:]
+        terminal_cost = (TERMINAL_POSITION_WEIGHT * np.dot(position_error, position_error)
+                         + TERMINAL_VELOCITY_WEIGHT * np.dot(velocity_error, velocity_error))
+        # One action proposes the whole plan, and the terminal cost is charged once.
+        reward = -float(costs.sum() + terminal_cost)
+        records.append((obs, raw.astype(np.float32), logp, value, reward))
     return records, {'fuel_m_s': fuel, 'position_m': np.linalg.norm(final[:3]-m.GOAL[:3]),
                      'velocity_m_s': np.linalg.norm(final[3:]-m.GOAL[3:]),
                      'pws_m': pws, 'pas_m': pas, 'tracking_m': tracking,
@@ -444,17 +452,31 @@ def self_check():
     burns, miss = m.complete_last_two(start, times, minimum_norm_seed(start, times)[:4])
     assert miss[0] < 1e-3 and np.isfinite(burns).all()
     data = {'starts': start[None], 'replan_times': times[None], 'replan_burns': burns}
-    records, _, _ = episode_replan(ReplanPolicy(), data, 0, stochastic=True)
+    from unittest.mock import patch
+    execution_errors = np.zeros((6, 3))
+    execution_errors[-2, 0] = .002
+    execution_errors[-1, 1] = .035
+
+    def perturb_burn(burn, t, rng, error):
+        return burn + execution_errors[np.searchsorted(times, t)]
+
+    with patch(f'{__name__}.execute_error', side_effect=perturb_burn):
+        records, _, _ = episode_replan(ReplanPolicy(), data, 0, stochastic=True)
+    assert len(records) == 1
     action = records[0][1]
     first_four = np.clip(
         minimum_norm_seed(start, times)[:4]+10*np.tanh(action).reshape(4, 3), -10, 10
     )
     plan, _ = m.complete_last_two(start, times, first_four)
+    plan[0] += execution_errors
     from minduli_scvx import objectives
     mission_cost, _ = objectives(start, times, plan, 'mission')
-    assert len(records) == 1
-    np.testing.assert_allclose(records[0][-1], -mission_cost[0])
-    print('QCQP contraction, nonlinear terminal solve, and shared PPO reward checks passed')
+    final = m.trajectory(start, times, plan[0], times[-1:])[0]
+    error = m.to_eci(final, times[-1]) - m.to_eci(m.GOAL, times[-1])
+    assert np.linalg.norm(error[:3]) > 1 and np.linalg.norm(error[3:]) > .01
+    terminal_cost = np.sum(error[:3]**2) + 10_000 * np.sum(error[3:]**2)
+    np.testing.assert_allclose(records[0][-1], -(mission_cost[0] + terminal_cost))
+    print('QCQP contraction, terminal solve, and PPO terminal-penalty checks passed')
 
 
 def summarize(rows):

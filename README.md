@@ -31,9 +31,12 @@ python minduli_interim.py --self-check
 python minduli_compare.py
 ```
 
-Replanner PPO uses the negative sum of the six maneuver costs from the shared
-mission objective. Each nonterminal maneuver includes fuel and the following
-coast's line-of-sight and safety terms. The LOS cost uses the same per-coast
+Replanner PPO receives one reward per plan, equal to the negative sum of the six
+shared maneuver costs and a post-burn terminal penalty. The terminal penalty
+adds the squared norm of the ECI position error in meters and 10,000 times
+the squared norm of the ECI velocity error in meters per second. Each
+nonterminal maneuver includes fuel and the following coast's line-of-sight
+and safety terms. The LOS cost uses the same per-coast
 sample mean as PSO and mission-mode SCvx. The final maneuver includes fuel and
 the passive-safety check for a missed terminal burn. PSO uses its additional
 feasibility penalties for search, and SCvx uses the mission objective when
