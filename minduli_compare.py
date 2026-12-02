@@ -20,6 +20,7 @@ import minduli_setting as m
 
 torch.set_num_threads(1)
 SCALE = np.array([100_000.0]*3 + [5.0]*3)
+CORRECTION_LIMIT = 100.   # m/s per RTN component of each correction (Wijayatunga et al., corrected value)
 DEV_SCALE = np.array([15_000.0]*3 + [1.0]*3)
 REPLAN_CONTEXT_SAMPLES = 6
 
@@ -53,7 +54,28 @@ def context(state, nominal_path, t):
     return np.clip(((states-state)/DEV_SCALE).ravel(), -10, 10).astype(np.float32)
 
 
-def qcqp(deviation, dt, alpha):
+def qcqp(deviation, dt, alpha, bound=None):
+    """Minimum-norm correction meeting the contraction, with optional per-component bounds."""
+    dv, ok = qcqp_unbounded(deviation, dt, alpha)
+    if bound is None or np.max(np.abs(dv)) <= bound:
+        return dv, ok
+    import cvxpy as cp
+    a = cw(dt)
+    e, b = a @ deviation, a[:, 3:]
+    x = cp.Variable(3)
+    # Bounded QCQP: cheapest correction that meets the contraction within the bounds.
+    prob = cp.Problem(cp.Minimize(cp.sum_squares(x)),
+                      [cp.norm(e + b @ x) <= alpha*np.linalg.norm(deviation), cp.abs(x) <= bound])
+    prob.solve(solver='CLARABEL')
+    if prob.status in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+        return x.value, True
+    # Contraction impossible within the bounds: shrink the deviation as much as the bounds allow.
+    prob = cp.Problem(cp.Minimize(cp.norm(e + b @ x)), [cp.abs(x) <= bound])
+    prob.solve(solver='CLARABEL')
+    return x.value, False
+
+
+def qcqp_unbounded(deviation, dt, alpha):
     a = cw(dt)
     error = a @ deviation
     b = a[:, 3:]
@@ -183,12 +205,16 @@ def episode_fixed(policy, start, t0, stochastic=False, constant=None, error=None
         step_ctx = np.zeros(48, np.float32) if ctx is None else ctx
         raw, logp, value = policy_action(policy, obs, step_ctx, stochastic)
         alpha = 0. if j == len(nodes)-2 else (constant if constant is not None else np.clip(raw[0]+1, 0, 2))
-        correction, feasible = qcqp(current-nominal_post, nxt-t, alpha)
+        correction, feasible = qcqp(current-nominal_post, nxt-t, alpha, bound=CORRECTION_LIMIT)
         infeasible += not feasible
         impulse_limit_violations += np.max(np.abs(correction)) > 10
-        if enforce_limit:
-            correction *= min(1, 10/(np.max(np.abs(correction))+1e-12))
         commanded = nominal_burn + m.target(t)[1] @ correction
+        if enforce_limit:
+            # Saturate the total ECI command at 10 m/s per component, keeping its direction.
+            commanded *= min(1, 10/(np.max(np.abs(commanded))+1e-12))
+        # if enforce_limit:
+        #     correction *= min(1, 10/(np.max(np.abs(correction))+1e-12))
+        # commanded = nominal_burn + m.target(t)[1] @ correction
         executed = execute_error(commanded, t, rng, error)
         # nominal_burn is already in x, so apply only the difference plus correction.
         x[3:] += executed - nominal_burn
@@ -299,8 +325,10 @@ def episode_replan(policy, data, i, stochastic=False, error=None):
 def covariance_sigma(trace):
     """Angles-only EKF covariance check at 10 s; returns final 1-sigma position (m)."""
     p = np.diag(np.array([300., 100., 100., .3, .3, .3])**2)
-    q = np.diag(np.array([50., 50., 50., .1, .1, .1])**2)
-    sensor = np.eye(3)*1e-6
+    # q = np.diag(np.array([50., 50., 50., .1, .1, .1])**2)
+    # sensor = np.eye(3)*1e-6
+    q = np.zeros((6, 6))                    # no process noise (matches Wijayatunga et al.)
+    sensor = np.eye(3)*np.sin(1e-3)**2      # 1 mrad per axis
     ident = np.eye(6)
     last_t = trace[0][0]
     measurements = np.r_[np.arange(last_t+10, trace[-1][1]-1e-6, 10.), trace[-1][1]]
@@ -345,7 +373,7 @@ def nominal_trace_from(t0):
     trace = []
     for t, nxt in zip(nodes[:-1], nodes[1:]):
         burn = np.flatnonzero(np.isclose(NOM_TIMES, t, atol=1e-6))
-        if len(burn):
+        if len(burn) and t > t0 + 1e-6:
             x[3:] += NOM_BURNS[burn[0]]
         trace.append((t, nxt, x.copy()))
         x = m.propagate(x, nxt-t)
@@ -439,6 +467,16 @@ def self_check():
     control, feasible = qcqp(delta, 540., .7)
     assert feasible
     assert np.linalg.norm(cw(540.)@np.r_[delta[:3], delta[3:]+control]) <= .7*np.linalg.norm(delta)+1e-5
+    # bounded QCQP: forced to bind with a small bound
+    dev = np.array([5000., -3000., 500., 2., -1., 0.5])
+    dt, alpha = 540., 0.5
+    dv0, _ = qcqp(dev, dt, alpha)                 # unbounded
+    dv1, ok1 = qcqp(dev, dt, alpha, bound=1.)     # bound should bind
+    assert np.max(np.abs(dv0)) > 1., "test deviation too small to bind"
+    assert np.max(np.abs(dv1)) <= 1. + 1e-6
+    dv2, _ = qcqp(dev, dt, alpha, bound=1e6)      # bound never binds
+    assert np.allclose(dv2, dv0)
+    print("bounded qcqp ok, feasible =", ok1)
     start = m.START + np.array([5000., -1000., 200., 0., 0., 0.])
     times = np.linspace(4320., m.TOF, 6)
     burns, miss = m.complete_last_two(start, times, minimum_norm_seed(start, times)[:4])

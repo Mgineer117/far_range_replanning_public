@@ -33,10 +33,10 @@ def execute(start, t0, times, burns, stop=None):
     return x, trace, passive
 
 
-def fixed_plan(fixed, start, t0, c, reference=None, start_after_burn=True):
+def fixed_plan(fixed, start, t0, c, reference=None, start_after_burn=True, enforce_limit=False):
     """Execute the same alpha/QCQP guidance against any selected reference."""
     _, _, trace = c.episode_fixed(fixed, start, t0, reference=reference,
-                                 start_after_burn=start_after_burn)
+                                 start_after_burn=start_after_burn,enforce_limit=enforce_limit)
     x = m.to_eci(start, t0)
     times, burns = [], []
     for t, nxt, after in trace:
@@ -56,7 +56,7 @@ def learned_plan(planner, start, t0, c):
     return times, m.complete_last_two(start, times, first)[0][0]
 
 
-def assess(start, t0, times, burns, sigma_limit, c):
+def assess(start, t0, times, burns, sigma_limit, c, burn_limit=10.0):
     final, trace, passive = execute(start, t0, times, burns)
     pws = min(m.minimum_separation(x, t, nxt-t) for t, nxt, x in trace)
     pas = min(m.minimum_separation(x, t, 5400.) for t, x in passive)
@@ -74,8 +74,9 @@ def assess(start, t0, times, burns, sigma_limit, c):
     result['physical_feasible'] = bool(
         all(np.isfinite(v) for v in result.values()) and
         result['position_m'] < 1 and result['velocity_m_s'] < .01 and
-        min(pws, pas) >= m.KOZ and result['max_burn_component_m_s'] <= 10+1e-7)
-    result['feasible'] = bool(result['physical_feasible'] and sigma <= sigma_limit+1e-6)
+        min(pws, pas) >= m.KOZ and result['max_burn_component_m_s'] <= burn_limit+1e-7)
+    # result['feasible'] = bool(result['physical_feasible'] and sigma <= sigma_limit+1e-6) # REMOVED: observability is reported, not used as a hard constraint.
+    result['feasible'] = result['physical_feasible']
     return result
 
 
