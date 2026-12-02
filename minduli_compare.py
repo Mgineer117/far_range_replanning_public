@@ -53,7 +53,34 @@ def replan_input(state, t):
     return np.r_[state, t].astype(np.float32)
 
 
-def qcqp(deviation, dt, alpha):
+def qcqp(deviation, dt, alpha, bound=None, rotation=None, nominal_burn=None):
+    """Minimize the RTN correction while bounding the total ECI command."""
+    dv, ok = qcqp_unbounded(deviation, dt, alpha)
+    if bound is None:
+        return dv, ok
+    rotation = np.eye(3) if rotation is None else rotation
+    nominal_burn = np.zeros(3) if nominal_burn is None else nominal_burn
+    if np.max(np.abs(nominal_burn + rotation @ dv)) <= bound:
+        return dv, ok
+    import cvxpy as cp
+    a = cw(dt)
+    command = cp.Variable(3)
+    delta = command - nominal_burn
+    error = cp.norm(a @ deviation + (a[:, 3:] @ rotation.T) @ delta)
+    bounds = [cp.abs(command) <= bound]
+    radius = alpha*np.linalg.norm(deviation)
+    if ok:
+        problem = cp.Problem(cp.Minimize(cp.sum_squares(delta)), [*bounds, error <= radius])
+        problem.solve(solver='CLARABEL')
+    if not ok or command.value is None:
+        # When the prescribed contraction is infeasible, minimize the tracking error within the box.
+        cp.Problem(cp.Minimize(error), bounds).solve(solver='CLARABEL')
+    correction = rotation.T @ (np.clip(command.value, -bound, bound) - nominal_burn)
+    residual = a @ deviation + a[:, 3:] @ correction
+    return correction, np.linalg.norm(residual) <= radius + 1e-6
+
+
+def qcqp_unbounded(deviation, dt, alpha):
     a = cw(dt)
     error = a @ deviation
     b = a[:, 3:]
@@ -151,7 +178,7 @@ def policy_action(policy, obs, stochastic):
 
 
 def episode_fixed(policy, start, t0, stochastic=False, constant=None, error=None, seed=0,
-                  start_after_burn=True, enforce_limit=False, reference=None):
+                  start_after_burn=True, reference=None):
     # The guidance law is identical; only its reference state/impulses change.
     ref_start, ref_times, ref_burns = ((m.START, NOM_TIMES, NOM_BURNS)
                                         if reference is None else reference)
@@ -166,7 +193,7 @@ def episode_fixed(policy, start, t0, stochastic=False, constant=None, error=None
     trace = []
     prev_reward, prev_alpha = 0., 1.
     infeasible = 0
-    impulse_limit_violations = 0
+    command_limit_violations = 0
     for j, (t, nxt) in enumerate(zip(nodes[:-1], nodes[1:])):
         burn_id = np.flatnonzero(np.isclose(ref_times, t, atol=1e-5, rtol=0))
         nominal_burn = ref_burns[burn_id[0]] if len(burn_id) else np.zeros(3)
@@ -181,12 +208,12 @@ def episode_fixed(policy, start, t0, stochastic=False, constant=None, error=None
         obs = observation(current, nominal_post, t, remaining, prev_reward, prev_alpha)
         raw, logp, value = policy_action(policy, obs, stochastic)
         alpha = 0. if j == len(nodes)-2 else (constant if constant is not None else np.clip(raw[0]+1, 0, 2))
-        correction, feasible = qcqp(current-nominal_post, nxt-t, alpha)
+        rotation = m.target(t)[1]
+        correction, feasible = qcqp(current-nominal_post, nxt-t, alpha, m.BURN_LIMIT,
+                                    rotation, nominal_burn)
         infeasible += not feasible
-        impulse_limit_violations += np.max(np.abs(correction)) > 10
-        if enforce_limit:
-            correction *= min(1, 10/(np.max(np.abs(correction))+1e-12))
-        commanded = nominal_burn + m.target(t)[1] @ correction
+        commanded = nominal_burn + rotation @ correction
+        command_limit_violations += np.max(np.abs(commanded)) > m.BURN_LIMIT+1e-7
         executed = execute_error(commanded, t, rng, error)
         # nominal_burn is already in x, so apply only the difference plus correction.
         x[3:] += executed - nominal_burn
@@ -220,14 +247,14 @@ def episode_fixed(policy, start, t0, stochastic=False, constant=None, error=None
         prev_reward, prev_alpha = reward, alpha
         x = x_next
     # Final nominal burn at arrival, matching the paper's six-impulse schedule.
-    final_command = ref_burns[-1]
+    final_command = np.clip(ref_burns[-1], -m.BURN_LIMIT, m.BURN_LIMIT)
     x[3:] += execute_error(final_command, m.TOF, rng, error)
     fuel += np.linalg.norm(final_command)
     final = m.to_rel(x, m.TOF)
     return records, {'fuel_m_s': fuel, 'position_m': np.linalg.norm(final[:3]-m.GOAL[:3]),
                      'velocity_m_s': np.linalg.norm(final[3:]-m.GOAL[3:]),
                      'pws_m': pws, 'pas_m': pas, 'infeasible_steps': infeasible,
-                     'correction_limit_violations': impulse_limit_violations}, trace
+                     'command_limit_violations': command_limit_violations}, trace
 
 
 def expert_path(data, i, times):
@@ -305,8 +332,7 @@ def episode_replan(policy, data, i, stochastic=False, error=None):
 def covariance_sigma(trace):
     """Angles-only EKF covariance check at 10 s; returns final 1-sigma position (m)."""
     p = np.diag(np.array([300., 100., 100., .3, .3, .3])**2)
-    q = np.diag(np.array([50., 50., 50., .1, .1, .1])**2)
-    sensor = np.eye(3)*1e-6
+    sensor = np.eye(3)*np.sin(1e-3)**2      # 1 mrad per axis
     ident = np.eye(6)
     last_t = trace[0][0]
     measurements = np.r_[np.arange(last_t+10, trace[-1][1]-1e-6, 10.), trace[-1][1]]
@@ -318,7 +344,7 @@ def covariance_sigma(trace):
         for ts, state in zip(sample_times, states):
             dt = ts-last_t
             a = cw(dt)
-            p = a@p@a.T + q*(dt/10)
+            p = a@p@a.T  # PR evaluation uses zero process noise.
             r = state[:3]
             distance = np.linalg.norm(r)
             y = r/distance
@@ -350,8 +376,8 @@ def nominal_trace_from(t0):
     x = m.to_eci(m.trajectory(m.START, NOM_TIMES, NOM_BURNS, np.array([t0]))[0], t0)
     trace = []
     for t, nxt in zip(nodes[:-1], nodes[1:]):
-        burn = np.flatnonzero(np.isclose(NOM_TIMES, t, atol=1e-6))
-        if len(burn):
+        burn = np.flatnonzero(np.isclose(NOM_TIMES, t, atol=1e-6, rtol=0))
+        if len(burn) and t > t0 + 1e-6:
             x[3:] += NOM_BURNS[burn[0]]
         trace.append((t, nxt, x.copy()))
         x = m.propagate(x, nxt-t)
@@ -443,6 +469,26 @@ def self_check():
     control, feasible = qcqp(delta, 540., .7)
     assert feasible
     assert np.linalg.norm(cw(540.)@np.r_[delta[:3], delta[3:]+control]) <= .7*np.linalg.norm(delta)+1e-5
+    # bounded QCQP: forced to bind with a small bound
+    dev = np.array([5000., -3000., 500., 2., -1., 0.5])
+    dt, alpha = 540., 0.5
+    dv0, _ = qcqp(dev, dt, alpha)                 # unbounded
+    dv1, ok1 = qcqp(dev, dt, alpha, bound=1.)     # bound should bind
+    assert np.max(np.abs(dv0)) > 1., "test deviation too small to bind"
+    assert np.max(np.abs(dv1)) <= 1. + 1e-6
+    dv2, _ = qcqp(dev, dt, alpha, bound=1e6)      # bound never binds
+    assert np.allclose(dv2, dv0)
+    print("bounded qcqp ok, feasible =", ok1)
+    # Solve the contraction with the total ECI command box, including feedforward.
+    rotation = m.target(5000.)[1]
+    nominal_burn = np.array([9., -8., 9.])
+    alpha = .7
+    unbounded, _ = qcqp(dev, dt, alpha)
+    assert np.max(np.abs(nominal_burn + rotation @ unbounded)) > m.BURN_LIMIT
+    correction, feasible = qcqp(dev, dt, alpha, m.BURN_LIMIT, rotation, nominal_burn)
+    assert feasible
+    assert np.max(np.abs(nominal_burn + rotation @ correction)) <= m.BURN_LIMIT+1e-7
+    assert np.linalg.norm(cw(dt) @ (dev + np.r_[np.zeros(3), correction])) <= alpha*np.linalg.norm(dev)+1e-6
     start = m.START + np.array([5000., -1000., 200., 0., 0., 0.])
     times = np.linspace(4320., m.TOF, 6)
     obs = replan_input(start, times[0])
@@ -489,7 +535,7 @@ def summarize(rows):
         row['position_m'] < 1 and row['velocity_m_s'] < .01 and
         row['pws_m'] >= m.KOZ and row['pas_m'] >= m.KOZ and
         row.get('burn_limit_violation_m_s', 0) < 1e-6 and
-        row.get('correction_limit_violations', 0) == 0 for row in rows))
+        row.get('command_limit_violations', 0) == 0 for row in rows))
     return result
 
 
@@ -530,12 +576,6 @@ def split_cases(data):
     return np.flatnonzero(~validation), np.flatnonzero(validation)
 
 
-def evaluate(data, validation_ids, out, planning_delay_s=60., replanner_iterations=30):
-    """Run FRG and the three learned recovery variants on identical cases."""
-    from minduli_fourway import run
-    return run(data, validation_ids, out, planning_delay_s, replanner_iterations)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--self-check', action='store_true')
@@ -546,7 +586,8 @@ def main():
     parser.add_argument('--paper-updates', type=int, default=80)
     parser.add_argument('--episodes', type=int, default=20)
     parser.add_argument('--epochs', type=int, default=150)
-    parser.add_argument('--cases', type=int, help='Evenly sample this many validation cases for evaluation; default: all 200')
+    parser.add_argument('--cases', type=int, default=200, help='Number of fresh disturbances for evaluation')
+    parser.add_argument('--evaluation-seed', type=int, default=m.EVALUATION_SEED)
     parser.add_argument('--planning-delay-s', type=float, default=60.,
                         help='Assumed SCvx arrival budget in simulation seconds, not flight-hardware timing')
     parser.add_argument('--replanner-iterations', type=int, default=30)
@@ -558,21 +599,20 @@ def main():
             fourway_check({key: saved[key] for key in saved.files})
         return
     args.output.mkdir(parents=True, exist_ok=True)
-    with np.load(args.data) as file:
-        data = {key: file[key] for key in file.files}
-    global NOM_TIMES, NOM_BURNS
-    NOM_TIMES, NOM_BURNS = data['nominal_times'], data['nominal_burns']
-    train_ids, validation_ids = split_cases(data)
-    evaluation_ids = validation_ids
-    if args.cases is not None:
-        if not 1 <= args.cases <= len(validation_ids):
-            parser.error('--cases must be between 1 and the validation case count')
-        evaluation_ids = validation_ids[np.linspace(0, len(validation_ids)-1, args.cases, dtype=int)]
+    if args.cases < 1 or args.evaluation_seed < 0:
+        parser.error('--cases must be positive and --evaluation-seed nonnegative')
     if args.replanner_iterations < 1:
         parser.error('--replanner-iterations must be positive')
     if args.train:
+        with np.load(args.data) as file:
+            data = {key: file[key] for key in file.files}
+        global NOM_TIMES, NOM_BURNS
+        NOM_TIMES, NOM_BURNS = data['nominal_times'], data['nominal_burns']
+        train_ids, validation_ids = split_cases(data)
         train(data, train_ids, validation_ids, args.output, args)
-    evaluate(data, evaluation_ids, args.output, args.planning_delay_s, args.replanner_iterations)
+    from minduli_fourway import run
+    run(args.output, args.cases, args.planning_delay_s, args.replanner_iterations,
+        args.evaluation_seed)
 
 
 if __name__ == '__main__':

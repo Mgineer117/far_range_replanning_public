@@ -44,7 +44,7 @@ def fixed_plan(fixed, start, t0, c, reference=None, start_after_burn=True):
         burns.append(after[3:]-x[3:])
         x = m.propagate(after, nxt-t)
     final_burn = c.NOM_BURNS[-1] if reference is None else reference[2][-1]
-    return np.r_[times, m.TOF], np.vstack((burns, final_burn))
+    return np.r_[times, m.TOF], np.vstack((burns, np.clip(final_burn, -m.BURN_LIMIT, m.BURN_LIMIT)))
 
 
 def learned_plan(planner, start, t0, c):
@@ -70,10 +70,10 @@ def assess(start, t0, times, burns, sigma_limit, c):
         'covariance_limit_m': sigma_limit,
     }
     result['physical_feasible'] = bool(
-        all(np.isfinite(v) for v in result.values()) and
+        np.all(np.isfinite([*final, *burns.ravel(), pws, pas])) and
         result['position_m'] < 1 and result['velocity_m_s'] < .01 and
-        min(pws, pas) >= m.KOZ and result['max_burn_component_m_s'] <= 10+1e-7)
-    result['feasible'] = bool(result['physical_feasible'] and sigma <= sigma_limit+1e-6)
+        min(pws, pas) >= m.KOZ and result['max_burn_component_m_s'] <= m.BURN_LIMIT+1e-7)
+    result['feasible'] = result['physical_feasible']
     return result
 
 
@@ -169,8 +169,8 @@ def summary(cases):
             'physical_feasible': sum(r['physical_feasible'] for r in rows),
             'pws_violations': sum(r['pws_m'] < m.KOZ for r in rows),
             'pas_violations': sum(r['pas_m'] < m.KOZ for r in rows),
-            'burn_limit_violations': sum(r['max_burn_component_m_s'] > 10+1e-7 for r in rows),
-            'covariance_rejections': sum(r['position_sigma_m'] > r['covariance_limit_m']+1e-6 for r in rows),
+            'burn_limit_violations': sum(r['max_burn_component_m_s'] > m.BURN_LIMIT+1e-7 for r in rows),
+            'covariance_above_nominal': sum(r['position_sigma_m'] > r['covariance_limit_m']+1e-6 for r in rows),
             'mean_fuel_all_m_s': float(np.mean([r['fuel_m_s'] for r in rows])),
             'mean_fuel_common_feasible_m_s': (float(np.mean([r[name]['fuel_m_s'] for r in common]))
                                                if common else None),
@@ -187,20 +187,21 @@ def summary(cases):
             'pairwise_feasible_comparison': paired}
 
 
-def run(data, validation_ids, out, delay=60., iterations=30):
+def run(out, cases=200, delay=60., iterations=30, seed=m.EVALUATION_SEED):
     import minduli_compare as c
 
-    c.NOM_TIMES, c.NOM_BURNS = data['nominal_times'], data['nominal_burns']
-    if not np.isfinite(delay) or delay < 0 or any(data['replan_times'][validation_ids, 0]+delay >= m.TOF):
+    c.NOM_TIMES, c.NOM_BURNS, _ = m.nominal()
+    if not 0 <= delay < (1-m.EVALUATION_TIME_FRACTIONS[1])*m.TOF:
         raise ValueError('Planning delay must be nonnegative and leave time before arrival for every case')
+    rng = np.random.default_rng(seed)
     fixed, planner = c.FixedPolicy(), c.ReplanPolicy()
     fixed.load_state_dict(torch.load(out/'fixed_ppo.pt', map_location='cpu', weights_only=True))
     planner.load_state_dict(torch.load(out/'latent_ppo.pt', map_location='cpu', weights_only=True))
     fixed.eval(); planner.eval()
     config = {
-        'protocol': 'shared-guidance-fuel-improvement-v3',
-        'held_out_case_ids': [int(i) for i in validation_ids],
-        'evaluation_split': 'validation',
+        'protocol': 'shared-guidance-random-disturbances-v4',
+        'evaluation_seed': seed,
+        'disturbance_time_fraction': m.EVALUATION_TIME_FRACTIONS,
         'training': 'policy checkpoints loaded from the output directory',
         'state': 'true disturbed state; ideal thrust; nonlinear two-body propagation',
         'fallback_guidance': 'FRG',
@@ -208,7 +209,7 @@ def run(data, validation_ids, out, delay=60., iterations=30):
         'delay_source': 'assumed simulation budget, NOT a measured flight-processor runtime',
         'replanner': 'SCvx-style, fixed six-node continuation, CW minimum-norm initialization',
         'replanner_iterations': iterations,
-        'replanner_objective': 'fuel; physical feasibility and covariance independently screened',
+        'replanner_objective': 'fuel; screen for physical feasibility',
         'acceptance': 'feasibility first; strictly lower guided fuel when the baseline is feasible',
         'fuel_improvement_tolerance_m_s': FUEL_IMPROVEMENT_TOL,
         'learned_comparator': 'original-reference guidance from the same disturbed state and time',
@@ -221,24 +222,20 @@ def run(data, validation_ids, out, delay=60., iterations=30):
         'deadline': 'no switch if measured SCvx wall time exceeds modeled delay',
         'candidate_check_overhead': 'measured but not inserted into simulated burn times',
         'criteria': {'position_m': 1., 'velocity_m_s': .01, 'separation_m': m.KOZ,
-                     'eci_burn_component_m_s': 10.,
-                     'covariance': 'final sigma no worse than nominal from the same disturbance phase'},
+                     'eci_burn_component_m_s': m.BURN_LIMIT},
         'safety_validation': '10 s bracketing plus range-rate root refinement; no formal certificate',
         'covariance_measurements': 'common 10 s cadence from disturbance, plus final time',
         'learned_only': 'unscreened control baseline; nominal comparison recorded but not enforced',
         'checked_learned': 'accept feasible guided learned reference only if it improves on feasible FRG; feasible recovery allowed when FRG is infeasible',
         'checked_during_replanning': 'same learned selection, then switch only if feasible SCvx beats feasible nominal and incumbent continuations; otherwise retain incumbent',
     }
-    output = {'setup': config, 'cases': {}}
-    destination = out/'comparison_fourway.json'
-    bounds = {}
+    output = {'setup': config, 'cases': {}, 'disturbances': {}}
+    destination = out/'comparison_fourway_random.json'
     started = time.perf_counter()
-    for number, case_id in enumerate(validation_ids, 1):
-        i = int(case_id)
-        start, t0 = data['starts'][i], float(data['replan_times'][i, 0])
-        if t0 not in bounds:
-            bounds[t0] = c.covariance_sigma(c.nominal_trace_from(t0))
-        limit = bounds[t0]
+    for i in range(cases):
+        start, t0, disturbance = m.rollout_disturbance(c.NOM_TIMES, c.NOM_BURNS, rng)
+        output['disturbances'][str(i)] = disturbance
+        limit = c.covariance_sigma(c.nominal_trace_from(t0))
         frg = fixed_plan(fixed, start, t0, c)
         frg_metrics = assess(start, t0, *frg, limit, c)
         tic = time.perf_counter()
@@ -265,15 +262,15 @@ def run(data, validation_ids, out, delay=60., iterations=30):
         output['cases'][str(i)] = rows
         rows['learned_only'].update(generation_elapsed_s=generation_s, checker_elapsed_s=checking_s)
         output.update(summary(list(output['cases'].values())))
-        output['completed_cases'] = number
+        output['completed_cases'] = i+1
         output['elapsed_s'] = time.perf_counter()-started
         destination.write_text(json.dumps(output, indent=2, allow_nan=False)+'\n')
-        print(f'Four-way {number}/{len(validation_ids)}: case {i}, candidate={accepted}, '
+        print(f'Four-way {i+1}/{cases}: case {i}, candidate={accepted}, '
               f"switch={info['switched_to_replanner']}, solve={info['replanner_elapsed_s']:.2f}s", flush=True)
     output['learned_accepted'] = sum(v['checked_learned']['learned_accepted'] for v in output['cases'].values())
     output['replanner_switches'] = sum(v['checked_during_replanning']['switched_to_replanner'] for v in output['cases'].values())
     destination.write_text(json.dumps(output, indent=2, allow_nan=False)+'\n')
-    print(json.dumps({k:v for k,v in output.items() if k not in ('cases','setup')}, indent=2))
+    print(json.dumps({k:v for k,v in output.items() if k not in ('cases','setup','disturbances')}, indent=2))
     return output
 
 

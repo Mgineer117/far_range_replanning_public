@@ -9,12 +9,14 @@ Code and saved inputs for comparing four recovery strategies in a far-range, ang
 | `minduli_fourway.py` | Common execution/validation, checked-learned selection, SCvx handoff, and matched-case summaries. |
 | `minduli_interim.py` | PGDR: apply the learned first burn, then run PSO from the state reached after a modeled planning delay. |
 | `minduli_scvx.py` | Standalone SCvx-style constrained recovery planner, with cold, stored-PSO, or learned initialization. |
+| `reconvergence.py` | Compare nominal tracking with immediate PSO/SCvx replanning on matched disturbances. |
+| `plot_reconvergence.py` | Plot feasibility and fuel differences from the reconvergence results. |
 | `data/minduli_setting_data.npz` | The 1,000 recovery cases. |
 | `results/fixed_ppo.pt`, `results/latent_ppo.pt` | Saved weights for the two policies. |
 
-The cases comprise ten perturbations at each of 100 nominal points. We assign every fifth point to validation and the other points to training, giving 800 training and 200 validation cases. The validation set is used for checkpoint selection and evaluation.
+The cases comprise ten perturbations at each of 100 nominal points. We assign every fifth point to validation and the other points to training, giving 800 training and 200 validation cases. The validation set is used for checkpoint selection. Rollout evaluation draws its own disturbances.
 
-The replanner takes seven inputs: the disturbed chaser position and velocity in the target-relative frame, and the disturbance time. It normalizes these inputs internally using fixed scales. It predicts corrections for the first four burns. The replanner and PSO both use the target-aligned, zero-revolution Lambert transfer for burn five and match the arrival velocity with burn six. The bundled dataset and checkpoint were generated with the earlier shooting solver. The bundled replanner checkpoint is from PPO update 35, which had the lowest validation cost.
+The replanner takes seven inputs: the disturbed chaser position and velocity in the target-relative frame, and the disturbance time. It normalizes these inputs internally using fixed scales. It predicts corrections for the first four burns. The replanner and PSO both use the target-aligned, zero-revolution Lambert transfer for burn five and match the arrival velocity with burn six. The bundled dataset and checkpoint were generated with the earlier shooting solver, a range-scaled position box, and zero velocity disturbance. New dataset generation uses a fixed 30 km by 30 km by 1.5 km RTN position disturbance box at every disturbance time. Each RTN velocity component is sampled independently from a uniform distribution on `[-0.5, 0.5]` m/s by default. Set `--velocity-perturbation 0` to generate position-only disturbances. The bundled replanner checkpoint is from PPO update 35, which had the lowest validation cost.
 
 ## Run
 
@@ -43,7 +45,7 @@ feasibility penalties for search, and SCvx uses the mission objective when
 configured with `--objective mission`. The bundled replanner checkpoint
 predates the shared mission reward.
 
-`minduli_compare.py` evaluates the saved weights on the 200 validation cases and writes `results/comparison_fourway.json`. The bundled replanner uses seven inputs and the 80/20 split. The bundled tracking policy was trained under the prior split. Use `python minduli_compare.py --train` to retrain both policies on the existing data. The old `comparison.json` is a historical experiment with a stored-PSO fallback, not the current four-way result. `minduli_interim.py` is a separate historical PSO-delay experiment; it is not called by the main comparison.
+`minduli_compare.py` evaluates the saved weights on 200 fresh disturbances and writes `results/comparison_fourway_random.json`. The bundled replanner uses seven inputs and the 80/20 split. The bundled tracking policy was trained under the prior split. Use `python minduli_compare.py --train` to retrain both policies on the existing data. The old `comparison.json` is a historical experiment with a stored-PSO fallback. `minduli_interim.py` is a separate historical PSO-delay experiment.
 
 ## Four-way comparison setup
 
@@ -60,10 +62,18 @@ python minduli_compare.py --cases 5 --planning-delay-s 60 --replanner-iterations
 python minduli_compare.py --planning-delay-s 60 --replanner-iterations 30
 ```
 
-The default is all 200 validation states, with no retraining, true-state inputs,
-ideal thrust, and nonlinear two-body propagation. Learned and SCvx recovery
-references each have six newly spaced maneuver nodes. All methods use the
-same saved alpha-selection policy and QCQP correction law on the original
+The default uses 200 independent disturbances, true-state inputs, ideal thrust,
+and nonlinear two-body propagation with saved weights. For each case, the
+disturbance time is uniform from 20% to 80% of the mission (1.2 to 4.8 h).
+At that time, the simulator perturbs the propagated nominal state. It draws
+the radial, along-track, and cross-track position offsets independently
+from ±15 km, ±15 km, and ±0.75 km, and each velocity offset from ±0.5 m/s.
+Fresh draws keep checkpoint selection separate from evaluation. All methods
+share each draw, and failures count toward the total. Set `--evaluation-seed`
+to reproduce or change the draws (default 2026).
+
+Learned and SCvx recovery references each have six newly spaced maneuver nodes.
+All methods use the same saved alpha-selection policy and QCQP correction law on the original
 540 s guidance clock, augmented by reference burn nodes and handoff. Feedforward
 commands come from the selected reference. Policy history resets at disturbance
 and reference handoff; weights never change. The saved alpha policy was trained
@@ -74,9 +84,16 @@ isolates reference selection; it does not establish robustness to later navigati
 or thrust errors. The target is unchanged: a 1 km along-track relative state at
 the original six-hour arrival. Every executed trajectory is assessed using the
 same terminal tolerances (1 m / 0.01 m/s), 500 m point-wise and missed-burn
-passive safety, and 10 m/s ECI command-component bounds. Final position sigma
-must not exceed nominal from the same disturbance phase. Covariance uses a
-common 10 s measurement cadence, independent of burn or handoff count.
+passive safety, and a 10 m/s bound on each component of the total ECI burn.
+Applying the same bound gives nominal tracking and replanning the same thrust
+authority. The QCQP bounds the sum of the reference burn and the feedback
+correction in ECI coordinates. If the prescribed contraction is infeasible,
+the guidance minimizes the tracking error within the same bound.
+
+Final position sigma is reported alongside the nominal value for the same
+disturbance time. Acceptance uses the terminal, safety, and burn limits.
+The EKF propagates covariance with zero process noise and a common 10 s
+measurement cadence. It carries covariance through maneuver nodes.
 
 Reference acceptance prioritizes feasibility, then lower predicted fuel. At the
 disturbance, the checked variants compare the guided learned-reference rollout
@@ -105,15 +122,26 @@ plans from the predicted state at handoff while the bridge executes in the
 simulation. Ideal dynamics make that prediction exact. Measured desktop SCvx
 wall time is recorded separately, and a plan that takes longer than the modeled
 budget is not used. Candidate-generation/checking times are measured but are
-not inserted into the simulated burn schedule. This is a deterministic latency
-experiment, not flight-hardware or closed-loop estimator validation.
+not inserted into the simulated burn schedule.
 
 Each JSON case records all four executed outcomes, candidate acceptance,
 SCvx termination/convergence, switch decisions, and solver timing. Aggregates
-separate physical feasibility from the additional covariance check. Fuel is
+report physical feasibility and covariance metrics. Fuel is
 reported both over all cases (including failures) and on jointly feasible
 cases; only the latter supports a matched efficiency comparison. Partial
-results are saved after every case. `--cases` evenly samples the validation set for evaluation.
+results are saved after every case. `--cases` sets the number of random disturbances.
+
+`python reconvergence.py` compares FRG with an immediate PSO/SCvx replan on
+the same random draws when the evaluation seed matches. It uses 128 PSO
+particles and 200 iterations to generate each fresh warm start. Results are
+written to `results/reconvergence_random.json`.
+
+To run a small comparison and plot it (requires Matplotlib):
+
+```bash
+python reconvergence.py --cases 5 --output /tmp/reconvergence_smoke.json
+python plot_reconvergence.py /tmp/reconvergence_smoke.json
+```
 
 ## Four-way results
 
@@ -127,9 +155,8 @@ The shared-guidance, feasibility-only experiment is archived in
 `results/comparison_fourway_shared_guidance_v2.json`. Its results predate the
 fuel-improvement acceptance rule.
 
-The current protocol is `shared-guidance-fuel-improvement-v3`. Results are written
-to `results/comparison_fourway.json`; `completed_cases` distinguishes partial runs
-from the complete 200-case evaluation.
+The random-disturbance protocol is `shared-guidance-random-disturbances-v4`.
+Its `completed_cases` field tracks completed rollouts.
 
 The results below use the prior split's 200 held-out cases and the historical eight-sample replanner, a
 60 s assumed handoff budget, and at most 30 SCvx iterations.

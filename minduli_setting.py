@@ -25,8 +25,13 @@ N = np.sqrt(MU / R**3)
 TOF = 21_600.0
 # Radius of the spherical keep-out zone centered on the target [m].
 KOZ = 500.0
+BURN_LIMIT = 10.0  # m/s per ECI component
 MISSION_FUEL_WEIGHT = 1/1.7446
 MISSION_LOS_WEIGHT = 2000.
+POSITION_PERTURBATION = 15_000.
+VELOCITY_PERTURBATION = .5
+EVALUATION_TIME_FRACTIONS = (.2, .8)
+EVALUATION_SEED = 2026
 # Chaser states relative to the target in its rotating RTN frame:
 # [radial, along-track, cross-track position (m), corresponding velocities (m/s)].
 # Arrival is 1 km along-track, with zero velocity in the rotating frame.
@@ -240,6 +245,23 @@ def nominal():
     return times, burns[0], path
 
 
+def sample_disturbance(rng, position_perturbation=POSITION_PERTURBATION,
+                       velocity_perturbation=VELOCITY_PERTURBATION):
+    """Independently draw the RTN position and velocity offsets in SI units."""
+    spread = position_perturbation * np.array([1., 1., .05])
+    return np.r_[rng.uniform(-spread, spread),
+                 rng.uniform(-velocity_perturbation, velocity_perturbation, 3)]
+
+
+def rollout_disturbance(times, burns, rng):
+    """Propagate the nominal mission to a random time and perturb it once."""
+    t0 = rng.uniform(*(TOF * np.array(EVALUATION_TIME_FRACTIONS)))
+    delta = sample_disturbance(rng)
+    start = trajectory(START, times, burns, np.array([t0]))[0] + delta
+    return start, t0, {'time_s': float(t0), 'position_offset_rtn_m': delta[:3].tolist(),
+                       'velocity_offset_rtn_m_s': delta[3:].tolist()}
+
+
 def maneuver_costs(start, times, burns, samples_per_segment=12):
     """Shared mission cost per maneuver for a batch of complete burn plans."""
     count = len(burns)
@@ -359,7 +381,8 @@ def validated_safety(start, times, burns):
 
 
 def generate(path, points=100, per_point=10, particles=16, iterations=20, seed=7,
-             position_perturbation=15_000., velocity_perturbation=0.):
+             position_perturbation=POSITION_PERTURBATION,
+             velocity_perturbation=VELOCITY_PERTURBATION):
     nominal_times, nominal_burns, nominal_path = nominal()
     rng = np.random.default_rng(seed)
     ids = np.linspace(30, 900, points, dtype=int)
@@ -368,7 +391,8 @@ def generate(path, points=100, per_point=10, particles=16, iterations=20, seed=7
     first_group = 0
     if checkpoint.exists():
         with np.load(checkpoint) as saved:
-            if (int(saved['points']) != points or int(saved['per_point']) != per_point or
+            if ('position_box' not in saved or str(saved['position_box']) != 'fixed' or
+                int(saved['points']) != points or int(saved['per_point']) != per_point or
                 float(saved['position_perturbation']) != position_perturbation or
                 float(saved['velocity_perturbation']) != velocity_perturbation):
                 raise ValueError('Checkpoint settings differ from requested generation settings')
@@ -391,18 +415,15 @@ def generate(path, points=100, per_point=10, particles=16, iterations=20, seed=7
                             replan_times=burn_times, replan_burns=controls,
                             replan_offsets=offsets, replan_paths=np.concatenate(plans),
                             replan_metrics=metrics, seed=seed, points=points, per_point=per_point,
-                            position_perturbation=position_perturbation,
+                            position_box='fixed', position_perturbation=position_perturbation,
                             velocity_perturbation=velocity_perturbation,
                             rng_state=json.dumps(rng.bit_generator.state))
     tic = time.time()
     for g, k in enumerate(ids[first_group:], start=first_group):
         for q in range(per_point):
-            scale = min(1., max(.1, np.linalg.norm(nominal_path[k, :3])/np.linalg.norm(START[:3])))
             for attempt in range(30):
                 if attempt % 3 == 0:
-                    position_spread = position_perturbation*np.array([1., 1., .05])*scale
-                    delta = np.r_[rng.uniform(-position_spread, position_spread),
-                                  rng.uniform(-velocity_perturbation, velocity_perturbation, 3)]
+                    delta = sample_disturbance(rng, position_perturbation, velocity_perturbation)
                     state = nominal_path[k] + delta
                     warm = None
                 size = particles if attempt % 3 == 0 else max(particles, 32)
@@ -485,8 +506,9 @@ def main():
     parser.add_argument('--per-point', type=int, default=10)
     parser.add_argument('--particles', type=int, default=16)
     parser.add_argument('--iterations', type=int, default=20)
-    parser.add_argument('--position-perturbation', type=float, default=15_000.)
-    parser.add_argument('--velocity-perturbation', type=float, default=0.)
+    parser.add_argument('--position-perturbation', type=float, default=POSITION_PERTURBATION)
+    parser.add_argument('--velocity-perturbation', type=float, default=VELOCITY_PERTURBATION,
+                        help='Per-axis RTN velocity disturbance half-width in m/s')
     args = parser.parse_args()
     if args.command == 'self-check':
         self_check()
