@@ -41,18 +41,12 @@ def rollout(start, times, candidates):
     return burns, np.concatenate(clearances, axis=1), miss
 
 
-def objectives(start, times, candidates, burns, objective):
+def objectives(start, times, burns, objective):
     fuel = np.linalg.norm(burns, axis=-1).sum(axis=1)
     if objective == 'fuel':
         return fuel, fuel
-    # Recover precisely the existing smooth fuel/geometry/Gaussian safety cost;
-    # hard-violation penalties are handled separately by the SCvx merit function.
-    value, _, pws, pas = m.score(start, times, candidates.reshape(-1, 4, 3))
-    overflow = np.maximum(np.abs(burns[:, 4:])-10, 0).sum(axis=(1, 2))
-    violation = np.maximum(m.KOZ-pws, 0)/m.KOZ + np.maximum(m.KOZ-pas, 0)/m.KOZ
-    _, miss = m.complete_last_two(start, times, candidates.reshape(-1, 4, 3))
-    value -= 100*overflow + 100_000*overflow**2 + 100_000*violation**2 + miss
-    return value, fuel/1.7446
+    costs, _, _ = m.maneuver_costs(start, times, burns)
+    return costs.sum(axis=1), m.MISSION_FUEL_WEIGHT * fuel
 
 
 def assess(start, times, burns, max_sigma=None):
@@ -113,12 +107,12 @@ def scvx(start, t0, warm=None, iterations=30, objective='mission', max_sigma=Non
     initial_burns = m.complete_last_two(start, times, z.reshape(4, 3))[0][0]
     initial_metrics = assess(start, times, initial_burns, max_sigma)
     if initial_metrics['feasible']:
-        initial_cost = objectives(start, times, z[None], initial_burns[None], objective)[0][0]
+        initial_cost = objectives(start, times, initial_burns[None], objective)[0][0]
         best = (float(initial_cost), initial_burns.copy(), initial_metrics)
 
     def evaluate(points):
         burns, distance, miss = rollout(start, times, points)
-        values, fuel_term = objectives(start, times, points, burns, objective)
+        values, fuel_term = objectives(start, times, burns, objective)
         # A small clearance buffer protects against final nonlinear roundoff.
         g = np.concatenate(((distance-m.KOZ-.1)/m.KOZ,
                             (10-burns.reshape(-1, 18))/10,
@@ -144,7 +138,7 @@ def scvx(start, t0, warm=None, iterations=30, objective='mission', max_sigma=Non
         step = cp.Variable(12)
         slack = cp.Variable(len(g0), nonneg=True)
         affine_burns = cp.reshape(b0.reshape(18)+jb@step, (6, 3), order='C')
-        scale = 1. if objective == 'fuel' else 1/1.7446
+        scale = 1. if objective == 'fuel' else m.MISSION_FUEL_WEIGHT
         model_cost = (scale*cp.sum(cp.norm(affine_burns, axis=1)) +
                       (f0-fuel_term[0]) + gradient@step)
         problem = cp.Problem(cp.Minimize(model_cost+penalty*cp.sum(slack)),
@@ -190,7 +184,7 @@ def scvx(start, t0, warm=None, iterations=30, objective='mission', max_sigma=Non
         # Keep validation and algorithm termination distinct, even on failure.
     else:
         _, burns, metrics = best
-    cost = objectives(start, times, burns[:4].reshape(1, 12), burns[None], objective)[0][0]
+    cost = objectives(start, times, burns[None], objective)[0][0]
     metrics.update(status=status, converged=status == 'converged',
                    objective_value=float(cost), iterations=len(history), objective=objective,
                    elapsed_s=time.perf_counter()-started, history=history)

@@ -25,6 +25,8 @@ N = np.sqrt(MU / R**3)
 TOF = 21_600.0
 # Radius of the spherical keep-out zone centered on the target [m].
 KOZ = 500.0
+MISSION_FUEL_WEIGHT = 1/1.7446
+MISSION_LOS_WEIGHT = 2000.
 # Chaser states relative to the target in its rotating RTN frame:
 # [radial, along-track, cross-track position (m), corresponding velocities (m/s)].
 # Arrival is 1 km along-track, with zero velocity in the rotating frame.
@@ -238,16 +240,14 @@ def nominal():
     return times, burns[0], path
 
 
-def score(start, times, first_four, samples_per_segment=12):
-    burns, terminal_miss = complete_last_two(start, times, first_four)
+def maneuver_costs(start, times, burns, samples_per_segment=12):
+    """Shared mission cost per maneuver for a batch of complete burn plans."""
     count = len(burns)
     x = np.broadcast_to(to_eci(start, times[0]), (count, 6)).copy()
-    fuel = np.linalg.norm(burns, axis=-1).sum(axis=1)
-    obs = np.zeros(count)
-    safety = np.zeros(count)
+    costs = MISSION_FUEL_WEIGHT * np.linalg.norm(burns, axis=-1)
     min_pws = np.full(count, np.inf)
     min_pas = np.full(count, np.inf)
-    for j in range(5):
+    for j in range(len(times)-1):
         ballistic = x.copy()
         x[:, 3:] += burns[:, j]
         tt = times[j] + (times[j+1]-times[j]) * np.linspace(0, 1, samples_per_segment, endpoint=False)
@@ -257,18 +257,20 @@ def score(start, times, first_four, samples_per_segment=12):
         rel_free = to_rel(free, tt[None])
         rr = np.linalg.norm(rel[..., :3], axis=-1)
         min_pws = np.minimum(min_pws, rr.min(axis=1))
-        safety += np.exp(-rr*rr/(2*(KOZ/3)**2)).sum(axis=1)
+        costs[:, j] += np.exp(-rr*rr/(2*(KOZ/3)**2)).sum(axis=1)
         y = rel[..., :3] / np.maximum(rr[..., None], 1e-9)
         free_rr = np.linalg.norm(rel_free[..., :3], axis=-1)
         y_free = rel_free[..., :3] / np.maximum(free_rr[..., None], 1e-9)
-        obs += np.sum(y*y_free, axis=-1).mean(axis=1)
+        # The LOS weight multiplies a coast mean, equivalently applying
+        # MISSION_LOS_WEIGHT / samples_per_segment to each sample.
+        costs[:, j] += MISSION_LOS_WEIGHT * np.sum(y*y_free, axis=-1).mean(axis=1)
         # Direct ballistic-distance check. The paper uses an ROE-based RN
         # approximation; direct RN sampling labels even its nominal unsafe.
         pt = times[j] + np.linspace(0, 5400, 28)
         passive = to_rel(propagate(ballistic[:, None], pt[None]-times[j]), pt[None])
         pas = np.linalg.norm(passive[..., :3], axis=-1).min(axis=1)
         min_pas = np.minimum(min_pas, pas)
-        safety += np.exp(-pas*pas/(2*(KOZ/3)**2))
+        costs[:, j] += np.exp(-pas*pas/(2*(KOZ/3)**2))
         x = propagate(x, times[j+1]-times[j])
     # At the terminal node, paper uses the full distance for PAS.
     passive = x.copy()
@@ -276,10 +278,15 @@ def score(start, times, first_four, samples_per_segment=12):
     final_pas = to_rel(propagate(passive[:, None], pt[None]-times[-1]), pt[None])
     pas = np.linalg.norm(final_pas[..., :3], axis=-1).min(axis=1)
     min_pas = np.minimum(min_pas, pas)
-    safety += np.exp(-pas*pas/(2*(KOZ/3)**2))
+    costs[:, -1] += np.exp(-pas*pas/(2*(KOZ/3)**2))
+    return costs, min_pws, min_pas
+
+
+def score(start, times, first_four, samples_per_segment=12):
+    burns, terminal_miss = complete_last_two(start, times, first_four)
+    costs, min_pws, min_pas = maneuver_costs(start, times, burns, samples_per_segment)
     overflow = np.maximum(np.abs(burns[:, 4:]) - 10, 0).sum(axis=(1, 2))
-    # Obs mean has the same five segments for all candidates; weights from Table 2.
-    value = fuel/1.7446 + obs*1000/.5 + safety + 100*overflow + terminal_miss
+    value = costs.sum(axis=1) + 100*overflow + terminal_miss
     # Keep the paper's soft terms, but require feasible recovery experts.
     # The original soft objective alone produced unsafe perturbed-state plans.
     violation = np.maximum(KOZ-min_pws, 0)/KOZ + np.maximum(KOZ-min_pas, 0)/KOZ

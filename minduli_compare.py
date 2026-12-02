@@ -244,8 +244,9 @@ def episode_replan(policy, data, i, stochastic=False, error=None):
     obs = replan_input(start, times[0])
     raw, logp, value = policy_action(policy, obs, stochastic)
     first_four = np.clip(minimum_norm_seed(start, times)[:4]+10*np.tanh(raw).reshape(4, 3), -10, 10)
-    burns, miss = m.complete_last_two(start, times, first_four)
+    burns, _ = m.complete_last_two(start, times, first_four)
     burns = burns[0].copy()
+    applied_burns = np.empty_like(burns)
     x = m.to_eci(start, times[0])
     pws, pas = np.inf, np.inf
     trace = []
@@ -262,7 +263,8 @@ def episode_replan(policy, data, i, stochastic=False, error=None):
         if error and j == 5:
             burns[5] = m.to_eci(m.GOAL, m.TOF)[3:]-x[3:]
         x = x.copy()
-        x[3:] += execute_error(burns[j], t, rng, error)
+        applied_burns[j] = execute_error(burns[j], t, rng, error)
+        x[3:] += applied_burns[j]
         if j < 5:
             trace.append((t, times[j+1], x.copy()))
             mask = (path_times >= t-1e-8)&(path_times < times[j+1]-1e-8)
@@ -280,9 +282,12 @@ def episode_replan(policy, data, i, stochastic=False, error=None):
     final = m.to_rel(x, m.TOF)
     fuel = float(np.linalg.norm(burns, axis=1).sum())
     component_overflow = float(np.maximum(np.abs(burns)-10, 0).sum())
-    safety = max(0, m.KOZ-pws, m.KOZ-pas)/m.KOZ
-    reward = -(tracking/1000 + .05*fuel + 100*safety + 100*component_overflow)
-    records = [(obs, raw.astype(np.float32), logp, value, reward/10)] if stochastic else []
+    records = []
+    if stochastic:
+        costs, _, _ = m.maneuver_costs(start, times, applied_burns[None])
+        # One policy action proposes the whole plan, so the reward sums all
+        # maneuver costs without discounting between burns.
+        records.append((obs, raw.astype(np.float32), logp, value, -float(costs.sum())))
     return records, {'fuel_m_s': fuel, 'position_m': np.linalg.norm(final[:3]-m.GOAL[:3]),
                      'velocity_m_s': np.linalg.norm(final[3:]-m.GOAL[3:]),
                      'pws_m': pws, 'pas_m': pas, 'tracking_m': tracking,
@@ -438,7 +443,18 @@ def self_check():
     assert raw.shape == (12,) and np.isfinite(raw).all()
     burns, miss = m.complete_last_two(start, times, minimum_norm_seed(start, times)[:4])
     assert miss[0] < 1e-3 and np.isfinite(burns).all()
-    print('QCQP contraction and nonlinear terminal solve checks passed')
+    data = {'starts': start[None], 'replan_times': times[None], 'replan_burns': burns}
+    records, _, _ = episode_replan(ReplanPolicy(), data, 0, stochastic=True)
+    action = records[0][1]
+    first_four = np.clip(
+        minimum_norm_seed(start, times)[:4]+10*np.tanh(action).reshape(4, 3), -10, 10
+    )
+    plan, _ = m.complete_last_two(start, times, first_four)
+    from minduli_scvx import objectives
+    mission_cost, _ = objectives(start, times, plan, 'mission')
+    assert len(records) == 1
+    np.testing.assert_allclose(records[0][-1], -mission_cost[0])
+    print('QCQP contraction, nonlinear terminal solve, and shared PPO reward checks passed')
 
 
 def summarize(rows):

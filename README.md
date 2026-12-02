@@ -31,6 +31,15 @@ python minduli_interim.py --self-check
 python minduli_compare.py
 ```
 
+Replanner PPO uses the negative sum of the six maneuver costs from the shared
+mission objective. Each nonterminal maneuver includes fuel and the following
+coast's line-of-sight and safety terms. The LOS cost uses the same per-coast
+sample mean as PSO and mission-mode SCvx. The final maneuver includes fuel and
+the passive-safety check for a missed terminal burn. PSO uses its additional
+feasibility penalties for search, and SCvx uses the mission objective when
+configured with `--objective mission`. The bundled replanner checkpoint
+predates the shared mission reward.
+
 `minduli_compare.py` evaluates the saved weights on the 200 validation cases and writes `results/comparison_fourway.json`. The bundled replanner uses seven inputs and the 80/20 split. The bundled tracking policy was trained under the prior split. Use `python minduli_compare.py --train` to retrain both policies on the existing data. The old `comparison.json` is a historical experiment with a stored-PSO fallback, not the current four-way result. `minduli_interim.py` is a separate historical PSO-delay experiment; it is not called by the main comparison.
 
 ## Four-way comparison setup
