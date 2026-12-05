@@ -228,6 +228,7 @@ def run(out, cases=200, delay=60., iterations=30, seed=m.EVALUATION_SEED):
         'learned_only': 'unscreened control baseline; nominal comparison recorded but not enforced',
         'checked_learned': 'accept feasible guided learned reference only if it improves on feasible FRG; feasible recovery allowed when FRG is infeasible',
         'checked_during_replanning': 'same learned selection, then switch only if feasible SCvx beats feasible nominal and incumbent continuations; otherwise retain incumbent',
+        'scvx_koz_buffer_m': __import__('minduli_scvx').KOZ_BUFFER,
     }
     output = {'setup': config, 'cases': {}, 'disturbances': {}}
     destination = out/'comparison_fourway_random.json'

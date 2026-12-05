@@ -329,14 +329,27 @@ def episode_replan(policy, data, i, stochastic=False, error=None):
                      'burn_limit_violation_m_s': component_overflow}, trace
 
 
-def covariance_sigma(trace):
-    """Angles-only EKF covariance check at 10 s; returns final 1-sigma position (m)."""
-    p = np.diag(np.array([300., 100., 100., .3, .3, .3])**2)
+# Covariance resets: the base paper resets P to P0 at each nominal burn node.
+# Doing so here (reset_times=NOM_TIMES) gives a nominal final sigma of ~17.9 m,
+# vs 0.306 m without resets; the paper's Table 4 reports 0.209 m. Pending
+# clarification from the author, for now all results use no resets (reset_times=()).
+def covariance_sigma(trace, reset_times=()): 
+    """Angles-only EKF covariance check at 10 s; returns final 1-sigma position (m).
+
+    P is reset to P0 at the start of each segment whose start time is in reset_times
+    (the plan's planned burn nodes), excluding the first segment and arrival.
+    """
+    p0 = np.diag(np.array([300., 100., 100., .3, .3, .3])**2)
+    p = p0.copy()                                             
     sensor = np.eye(3)*np.sin(1e-3)**2      # 1 mrad per axis
     ident = np.eye(6)
     last_t = trace[0][0]
+    resets = np.asarray(reset_times, dtype=float)               
     measurements = np.r_[np.arange(last_t+10, trace[-1][1]-1e-6, 10.), trace[-1][1]]
     for t, nxt, x in trace:
+        if (len(resets) and t > trace[0][0]+1e-6 and t < m.TOF-1e-6     
+                and np.any(np.isclose(resets, t, atol=1e-6, rtol=0))):  
+            p, last_t = p0.copy(), t                                    
         sample_times = measurements[(measurements > t+1e-6) & (measurements <= nxt+1e-6)]
         if not len(sample_times):
             continue
@@ -591,7 +604,11 @@ def main():
     parser.add_argument('--planning-delay-s', type=float, default=60.,
                         help='Assumed SCvx arrival budget in simulation seconds, not flight-hardware timing')
     parser.add_argument('--replanner-iterations', type=int, default=30)
+    parser.add_argument('--scvx-buffer', type=float, default=.1,
+                        help='extra keep-out clearance (m) SCvx plans must keep')
     args = parser.parse_args()
+    import minduli_scvx
+    minduli_scvx.KOZ_BUFFER = args.scvx_buffer
     if args.self_check:
         self_check()
         from minduli_fourway import self_check as fourway_check

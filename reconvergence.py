@@ -45,17 +45,19 @@ def offset_info(disturbance, t0):
 
 def replan(start, t0, limit, iterations, seed):
     """Generate and compare fresh PSO and warm-started SCvx plans."""
-    from minduli_scvx import scvx
+    import minduli_scvx
     tic = time.perf_counter()
     times, burns, *_ = m.pso(start, t0, seed, particles=128, iterations=200)
     pso_elapsed = time.perf_counter()-tic
     pso = assess(start, t0, times, burns, limit)
     tic = time.perf_counter()
-    s_times, s_burns, status = scvx(start, t0, warm=burns, iterations=iterations,
+    s_times, s_burns, status = minduli_scvx.scvx(start, t0, warm=burns, iterations=iterations,
                                     objective='fuel', max_sigma=None)
     elapsed = time.perf_counter()-tic
     scv = assess(start, t0, s_times, s_burns, limit)
-    feasible = [(r['fuel_m_s'], name, r) for name, r in (('scvx', scv), ('pso', pso)) if r['feasible']]
+    need = m.KOZ + max(minduli_scvx.KOZ_BUFFER - .1, 0)   # same rule as minduli_scvx.assess
+    feasible = [(r['fuel_m_s'], name, r) for name, r in (('scvx', scv), ('pso', pso))
+                if r['feasible'] and min(r['pws_m'], r['pas_m']) >= need]
     best = min(feasible, key=lambda x: x[0]) if feasible else None
     return {'pso': pso, 'scvx': scv, 'scvx_status': status['status'],
             'pso_elapsed_s': pso_elapsed, 'scvx_elapsed_s': elapsed,
@@ -92,7 +94,11 @@ def main():
     p.add_argument('--cases', type=int, default=200, help='number of fresh disturbances')
     p.add_argument('--evaluation-seed', type=int, default=m.EVALUATION_SEED)
     p.add_argument('--output', type=Path, default=m.HERE/'results/reconvergence_random.json')
+    p.add_argument('--scvx-buffer', type=float, default=.1,
+                   help='extra keep-out clearance (m) the replan must keep')
     a = p.parse_args()
+    import minduli_scvx
+    minduli_scvx.KOZ_BUFFER = a.scvx_buffer
     if min(a.cases, a.iterations) < 1 or a.evaluation_seed < 0:
         p.error('--cases and --iterations must be positive and --evaluation-seed nonnegative')
     c.NOM_TIMES, c.NOM_BURNS, _ = m.nominal()
@@ -104,7 +110,7 @@ def main():
     a.output.parent.mkdir(parents=True, exist_ok=True)
     setup = {'evaluation_seed': a.evaluation_seed, 'disturbance_time_fraction': m.EVALUATION_TIME_FRACTIONS,
              'eci_burn_component_m_s': m.BURN_LIMIT, 'pso_particles': 128, 'pso_iterations': 200,
-             'scvx_iterations': a.iterations}
+             'scvx_iterations': a.iterations, 'scvx_iterations': a.iterations, 'scvx_koz_buffer_m': a.scvx_buffer}
     rows = []
     for i in range(a.cases):
         start, t0, disturbance = m.rollout_disturbance(c.NOM_TIMES, c.NOM_BURNS, rng)

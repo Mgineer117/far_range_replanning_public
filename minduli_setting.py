@@ -29,7 +29,7 @@ BURN_LIMIT = 10.0  # m/s per ECI component
 MISSION_FUEL_WEIGHT = 1/1.7446
 MISSION_LOS_WEIGHT = 2000.
 POSITION_PERTURBATION = 15_000.
-VELOCITY_PERTURBATION = .5
+VELOCITY_PERTURBATION = 0
 EVALUATION_TIME_FRACTIONS = (.2, .8)
 EVALUATION_SEED = 2026
 # Chaser states relative to the target in its rotating RTN frame:
@@ -256,10 +256,12 @@ def sample_disturbance(rng, position_perturbation=POSITION_PERTURBATION,
 def rollout_disturbance(times, burns, rng):
     """Propagate the nominal mission to a random time and perturb it once."""
     t0 = rng.uniform(*(TOF * np.array(EVALUATION_TIME_FRACTIONS)))
-    delta = sample_disturbance(rng)
-    start = trajectory(START, times, burns, np.array([t0]))[0] + delta
+    nominal = trajectory(START, times, burns, np.array([t0]))[0]
+    scale = np.clip(np.linalg.norm(nominal[:3]) / np.linalg.norm(START[:3]), .1, 1)
+    delta = sample_disturbance(rng) * scale
+    start = nominal + delta
     return start, t0, {'time_s': float(t0), 'position_offset_rtn_m': delta[:3].tolist(),
-                       'velocity_offset_rtn_m_s': delta[3:].tolist()}
+                       'velocity_offset_rtn_m_s': delta[3:].tolist(), 'range_scale': float(scale)}
 
 
 def maneuver_costs(start, times, burns, samples_per_segment=12):

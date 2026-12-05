@@ -17,7 +17,7 @@ import numpy as np
 import minduli_setting as m
 
 ROOT = Path(__file__).resolve().parent
-
+KOZ_BUFFER = .1   # m; extra clearance SCvx must keep beyond the KOZ (0.1 = default behavior)
 
 def rollout(start, times, candidates):
     """Batch exact two-body rollouts on the existing validation sample grids."""
@@ -73,7 +73,7 @@ def assess(start, times, burns, max_sigma=None):
         all(np.isfinite(v) for v in result.values()) and
         result['terminal_position_m'] < 1 and
         result['terminal_velocity_m_s'] < .01 and
-        min(pws, pas) >= m.KOZ and
+        min(pws, pas) >= m.KOZ + max(KOZ_BUFFER - .1, 0) and
         result['max_burn_component_m_s'] <= 10+1e-7 and
         (max_sigma is None or result['position_sigma_m'] <= max_sigma))
     return result
@@ -114,7 +114,7 @@ def scvx(start, t0, warm=None, iterations=30, objective='mission', max_sigma=Non
         burns, distance, miss = rollout(start, times, points)
         values, fuel_term = objectives(start, times, burns, objective)
         # A small clearance buffer protects against final nonlinear roundoff.
-        g = np.concatenate(((distance-m.KOZ-.1)/m.KOZ,
+        g = np.concatenate(((distance-m.KOZ-KOZ_BUFFER)/m.KOZ,
                             (10-burns.reshape(-1, 18))/10,
                             (10+burns.reshape(-1, 18))/10), axis=1)
         return burns, g, values, fuel_term, miss
