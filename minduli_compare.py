@@ -178,7 +178,7 @@ def policy_action(policy, obs, stochastic):
 
 
 def episode_fixed(policy, start, t0, stochastic=False, constant=None, error=None, seed=0,
-                  start_after_burn=True, reference=None):
+                  start_after_burn=True, reference=None, error_until=None):
     # The guidance law is identical; only its reference state/impulses change.
     ref_start, ref_times, ref_burns = ((m.START, NOM_TIMES, NOM_BURNS)
                                         if reference is None else reference)
@@ -194,6 +194,7 @@ def episode_fixed(policy, start, t0, stochastic=False, constant=None, error=None
     prev_reward, prev_alpha = 0., 1.
     infeasible = 0
     command_limit_violations = 0
+    max_command = 0.
     for j, (t, nxt) in enumerate(zip(nodes[:-1], nodes[1:])):
         burn_id = np.flatnonzero(np.isclose(ref_times, t, atol=1e-5, rtol=0))
         nominal_burn = ref_burns[burn_id[0]] if len(burn_id) else np.zeros(3)
@@ -214,7 +215,9 @@ def episode_fixed(policy, start, t0, stochastic=False, constant=None, error=None
         infeasible += not feasible
         commanded = nominal_burn + rotation @ correction
         command_limit_violations += np.max(np.abs(commanded)) > m.BURN_LIMIT+1e-7
-        executed = execute_error(commanded, t, rng, error)
+        max_command = max(max_command, float(np.max(np.abs(commanded))))
+        executed = execute_error(commanded, t, rng, 
+                                 error if error_until is None or t < error_until else None)
         # nominal_burn is already in x, so apply only the difference plus correction.
         x[3:] += executed - nominal_burn
         trace.append((t, nxt, x.copy()))
@@ -247,14 +250,23 @@ def episode_fixed(policy, start, t0, stochastic=False, constant=None, error=None
         prev_reward, prev_alpha = reward, alpha
         x = x_next
     # Final nominal burn at arrival, matching the paper's six-impulse schedule.
+    # final_command = np.clip(ref_burns[-1], -m.BURN_LIMIT, m.BURN_LIMIT)
+    # x[3:] += execute_error(final_command, m.TOF, rng, error)
+    # fuel += np.linalg.norm(final_command)
+    # final = m.to_rel(x, m.TOF)
     final_command = np.clip(ref_burns[-1], -m.BURN_LIMIT, m.BURN_LIMIT)
-    x[3:] += execute_error(final_command, m.TOF, rng, error)
+    final_executed = execute_error(final_command, m.TOF, rng, 
+                                   error if error_until is None or m.TOF < error_until else None)
+    x[3:] += final_executed
     fuel += np.linalg.norm(final_command)
+    max_command = max(max_command, float(np.max(np.abs(final_command))))
     final = m.to_rel(x, m.TOF)
     return records, {'fuel_m_s': fuel, 'position_m': np.linalg.norm(final[:3]-m.GOAL[:3]),
                      'velocity_m_s': np.linalg.norm(final[3:]-m.GOAL[3:]),
                      'pws_m': pws, 'pas_m': pas, 'infeasible_steps': infeasible,
-                     'command_limit_violations': command_limit_violations}, trace
+                     'command_limit_violations': command_limit_violations,
+                     'max_command_component_m_s': max_command,
+                     'final_executed_burn': final_executed}, trace
 
 
 def expert_path(data, i, times):

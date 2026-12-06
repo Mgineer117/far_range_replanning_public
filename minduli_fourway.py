@@ -33,18 +33,19 @@ def execute(start, t0, times, burns, stop=None):
     return x, trace, passive
 
 
-def fixed_plan(fixed, start, t0, c, reference=None, start_after_burn=True):
+def fixed_plan(fixed, start, t0, c, reference=None, start_after_burn=True,
+               error=None, seed=0, return_info=False, error_until=None):
     """Execute the same alpha/QCQP guidance against any selected reference."""
-    _, _, trace = c.episode_fixed(fixed, start, t0, reference=reference,
-                                 start_after_burn=start_after_burn)
+    _, info, trace = c.episode_fixed(fixed, start, t0, reference=reference,
+                                 start_after_burn=start_after_burn,error=error, seed=seed, error_until=error_until)
     x = m.to_eci(start, t0)
     times, burns = [], []
     for t, nxt, after in trace:
         times.append(t)
         burns.append(after[3:]-x[3:])
         x = m.propagate(after, nxt-t)
-    final_burn = c.NOM_BURNS[-1] if reference is None else reference[2][-1]
-    return np.r_[times, m.TOF], np.vstack((burns, np.clip(final_burn, -m.BURN_LIMIT, m.BURN_LIMIT)))
+    plan = (np.r_[times, m.TOF], np.vstack((burns, info['final_executed_burn'])))
+    return (*plan, info) if return_info else plan
 
 
 def learned_plan(planner, start, t0, c):
@@ -122,12 +123,18 @@ def handoff_plan(start, t0, base, delay, iterations, sigma_limit, c, fixed):
     nominal_continuation = fixed_plan(fixed, predicted, stop, c, start_after_burn=False)
     nominal_metrics = assess(start, t0, *with_prefix(nominal_continuation), sigma_limit, c)
     incumbent_metrics = assess(start, t0, *base, sigma_limit, c)
-    nominal_check = improvement_check(result, nominal_metrics)
-    incumbent_check = improvement_check(result, incumbent_metrics)
+    # nominal_check = improvement_check(result, nominal_metrics)
+    # incumbent_check = improvement_check(result, incumbent_metrics)
+    # Decide on the remaining flight only: the bridge is already flown when the plan arrives.
+    continuation_metrics = assess(predicted, stop, *continuation, sigma_limit, c)
+    nominal_remaining = assess(predicted, stop, *nominal_continuation, sigma_limit, c)
+    incumbent_remaining = assess(predicted, stop, base[0][~prefix], base[1][~prefix], sigma_limit, c)
+    nominal_check = improvement_check(continuation_metrics, nominal_remaining)
+    incumbent_check = improvement_check(continuation_metrics, incumbent_remaining)
     spent_fuel = float(np.linalg.norm(base[1][prefix], axis=1).sum())
     # A computed plan is available only if it fits the explicitly modeled budget.
     deadline_met = status['elapsed_s'] <= delay
-    continuation_metrics = assess(predicted, stop, *continuation, sigma_limit, c)
+    # continuation_metrics = assess(predicted, stop, *continuation, sigma_limit, c)
     switch = bool(status['feasible'] and continuation_metrics['physical_feasible'] and
                   deadline_met and nominal_check['accepted'] and incumbent_check['accepted'])
     if not status['feasible'] or not continuation_metrics['physical_feasible']:
@@ -155,7 +162,10 @@ def handoff_plan(start, t0, base, delay, iterations, sigma_limit, c, fixed):
             'incumbent_remaining_fuel_m_s': incumbent_metrics['fuel_m_s']-spent_fuel,
             'modeled_arrival_time_s': stop,
             'deadline_met_on_test_machine': deadline_met,
-            'switched_to_replanner': switch}
+            'switched_to_replanner': switch,
+            'reference_state': predicted.tolist(),
+            'reference_times': times.tolist(),
+            'reference_burns': burns.tolist()}
     return (combined if switch else base), info
 
 
