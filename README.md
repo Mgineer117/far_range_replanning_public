@@ -10,13 +10,18 @@ Code and saved inputs for comparing four recovery strategies in a far-range, ang
 | `minduli_interim.py` | PGDR: apply the learned first burn, then run PSO from the state reached after a modeled planning delay. |
 | `minduli_scvx.py` | Standalone SCvx-style constrained recovery planner, with cold, stored-PSO, or learned initialization. |
 | `reconvergence.py` | Compare nominal tracking with immediate PSO/SCvx replanning on matched disturbances. |
-| `plot_reconvergence.py` | Plot feasibility and fuel differences from the reconvergence results. |
+| `plot_reconvergence.py` | Plot reconvergence feasibility and the penalty against offset size, colored by time remaining. |
+| `thrust_error.py` | Four-way comparison flown with thrust-execution errors; decisions from error-free predictions. |
+| `review_fourway.py` | Feasibility, gate decisions, rescues, and metric tables for one four-way results file. |
+| `review_buffers.py` | One summary row per keep-out buffer from `results/fourway/` and `results/reconvergence/`. |
+| `review_thrust.py` | Violation rates, terminal error, and fuel by error level and method for thrust-error runs. |
+| `plot_fourway.py`, `plot_outcomes.py` | Plots of four-way fuel savings, covariance, and outcomes versus FRG. |
 | `data/minduli_setting_data.npz` | The 1,000 recovery cases. |
 | `results/fixed_ppo.pt`, `results/latent_ppo.pt` | Saved weights for the two policies. |
 
 The cases comprise ten perturbations at each of 100 nominal points. We assign every fifth point to validation and the other points to training, giving 800 training and 200 validation cases. The validation set is used for checkpoint selection. Rollout evaluation draws its own disturbances.
 
-The replanner takes seven inputs: the disturbed chaser position and velocity in the target-relative frame, and the disturbance time. It normalizes these inputs internally using fixed scales. It predicts corrections for the first four burns. The replanner and PSO both use the target-aligned, zero-revolution Lambert transfer for burn five and match the arrival velocity with burn six. The bundled dataset and checkpoint were generated with the earlier shooting solver, a range-scaled position box, and zero velocity disturbance. New dataset generation uses a fixed 30 km by 30 km by 1.5 km RTN position disturbance box at every disturbance time. Each RTN velocity component is sampled independently from a uniform distribution on `[-0.5, 0.5]` m/s by default. Set `--velocity-perturbation 0` to generate position-only disturbances. The bundled replanner checkpoint is from PPO update 35, which had the lowest validation cost.
+The replanner takes seven inputs: the disturbed chaser position and velocity in the target-relative frame, and the disturbance time. It normalizes these inputs internally using fixed scales. It predicts corrections for the first four burns. The replanner and PSO both use the target-aligned, zero-revolution Lambert transfer for burn five and match the arrival velocity with burn six. The bundled dataset and checkpoint were generated with the earlier shooting solver, a range-scaled position box, and zero velocity disturbance. The reported experiments use the bundled dataset; regenerating with the current defaults produces a different disturbance distribution. New dataset generation uses a fixed 30 km by 30 km by 1.5 km RTN position disturbance box at every disturbance time. Each RTN velocity component is sampled independently from a uniform distribution on `[-0.5, 0.5]` m/s by default. Set `--velocity-perturbation 0` to generate position-only disturbances. The bundled replanner checkpoint is from PPO update 35, which had the lowest validation cost.
 
 ## Run
 
@@ -67,7 +72,9 @@ and nonlinear two-body propagation with saved weights. For each case, the
 disturbance time is uniform from 20% to 80% of the mission (1.2 to 4.8 h).
 At that time, the simulator perturbs the propagated nominal state. It draws
 the radial, along-track, and cross-track position offsets independently
-from ±15 km, ±15 km, and ±0.75 km, and each velocity offset from ±0.5 m/s.
+from ±15 km, ±15 km, and ±0.75 km, scaled by the nominal range to the target
+divided by the 100 km initial range (clipped to [0.1, 1]), matching the bundled
+dataset. Velocity is not perturbed.
 Fresh draws keep checkpoint selection separate from evaluation. All methods
 share each draw, and failures count toward the total. Set `--evaluation-seed`
 to reproduce or change the draws (default 2026).
@@ -108,8 +115,10 @@ At handoff, SCvx explicitly minimizes fuel. Its guided candidate is compared wit
 both continuing the incumbent plan and returning to original-reference guidance
 from the same predicted handoff state and time. All alternatives share the
 executed prefix, its spent fuel, and its covariance history. A switch requires
-improvement against each feasible baseline and full-trajectory feasibility. An
-already incurred safety violation cannot be repaired retroactively. Total fuel
+the SCvx continuation to be feasible and to improve on each feasible baseline
+over the remaining transfer. The executed prefix is common to all alternatives
+and is not part of the comparison, so a violation already incurred during the
+bridge does not block an otherwise better switch. Total fuel
 in the results includes the bridge; recorded remaining-fuel comparisons exclude
 that common prefix. Per-case records include comparison costs, feasibility,
 savings, acceptance/rejection reasons, and deadline checks. This selection rule
@@ -134,7 +143,8 @@ results are saved after every case. `--cases` sets the number of random disturba
 `python reconvergence.py` compares FRG with an immediate PSO/SCvx replan on
 the same random draws when the evaluation seed matches. It uses 128 PSO
 particles and 200 iterations to generate each fresh warm start. Results are
-written to `results/reconvergence_random.json`.
+written to `results/reconvergence_random.json`; `--scvx-buffer` applies the
+same keep-out buffer to the replan.
 
 To run a small comparison and plot it (requires Matplotlib):
 
@@ -142,6 +152,44 @@ To run a small comparison and plot it (requires Matplotlib):
 python reconvergence.py --cases 5 --output /tmp/reconvergence_smoke.json
 python plot_reconvergence.py /tmp/reconvergence_smoke.json
 ```
+
+## Keep-out-zone buffer
+
+`minduli_compare.py` and `reconvergence.py` accept `--scvx-buffer METRES`
+(default 0.1): extra clearance beyond the 500 m keep-out zone that SCvx plans
+must keep, along the path and for missed burns. The default 0.1 m is only a
+numerical margin. Plans with a larger buffer are accepted only if they meet the
+buffered clearance. Each results file records the value as `scvx_koz_buffer_m`.
+
+```bash
+python minduli_compare.py --scvx-buffer 100 --output results/run_b100
+```
+
+`--output` must contain `fixed_ppo.pt` and `latent_ppo.pt`; the run writes
+`comparison_fourway_random.json` there. `python review_buffers.py` summarizes
+every `results/fourway/buffer*.json` and `results/reconvergence/buffer*.json`.
+
+## Thrust-execution errors
+
+`thrust_error.py` repeats the four-way comparison with thrust-execution errors
+(low: 2% magnitude, 1 deg pointing; high: 5%, 2 deg; 1 sigma). Decisions use
+error-free predictions: the learned-plan check at the disturbance, SCvx planning
+from the predicted handoff state, and the switch at handoff, judged on the
+remaining transfer from the state actually reached. The chosen plans are then
+flown with errors, several draws per case and error level. Path and passive
+safety and the command limit are pass/fail; terminal error and executed fuel
+are reported.
+
+```bash
+python thrust_error.py --cases 3 --draws 2 --output results/thrust/test.json
+python thrust_error.py --first 0 --cases 50 --scvx-buffer 100 --output results/thrust/b100_part0.json
+python review_thrust.py results/thrust/b100_part*.json
+```
+
+Run chunks in parallel with `--first`/`--cases`; `review_thrust.py` merges them.
+Cases whose disturbed state is already passively unsafe (a missed first burn
+enters the keep-out zone) are reported separately, since no method can change
+them.
 
 ## Four-way results
 
@@ -158,29 +206,23 @@ fuel-improvement acceptance rule.
 The random-disturbance protocol is `shared-guidance-random-disturbances-v4`.
 Its `completed_cases` field tracks completed rollouts.
 
-The results below use the prior split's 200 held-out cases and the historical eight-sample replanner, a
-60 s assumed handoff budget, and at most 30 SCvx iterations.
+Results on 200 fresh disturbances (seed 2026), 60 s handoff budget, 30 SCvx
+iterations, 0.1 m keep-out buffer, true state, and ideal thrust:
 
-| Method | Physical feasibility (higher is better) | Including covariance (higher is better) | Mean fuel on the same 15 cases feasible for all four (m/s; lower is better) |
+| Method | Feasible | Median fuel on the 126 cases feasible for all (m/s) | Better / worse than FRG |
 | --- | ---: | ---: | ---: |
-| FRG | 75/200 | 33/200 | 16.80 |
-| Learned only (unscreened baseline) | 83/200 | 81/200 | 17.34 |
-| Checked learned | 131/200 | 99/200 | 13.94 |
-| Checked learned during replanning | 141/200 | 126/200 | 11.84 |
+| FRG | 149/200 | 19.87 | — |
+| Learned only | 170/200 | 19.23 | 58 / 68 |
+| Checked learned | 193/200 | 14.99 | 58 / 0 |
+| Checked learned during replanning | 197/200 | 8.58 | 148 / 0 |
 
-The learned checker accepted 74 references: 8 fuel improvements and 66 feasible
-recoveries over infeasible nominal guidance. Seven otherwise feasible learned
-references were rejected for lack of a fuel improvement. SCvx supplied 68
-accepted reference switches. Every selected replacement passed the full checker;
-all 200 cases passed the per-case non-increasing-fuel audit whenever the
-comparison baseline was feasible. On the 33 cases feasible for FRG and each
-checked alternative, average savings versus FRG were 1.30 m/s for checked learned
-and 2.54 m/s for checked learned during replanning.
-
-The replanning feasibility count is 126/200, versus 147/200 in the prior
-feasibility-only, mission-objective run. The new fuel objective and stricter
-selection trade some recovery coverage for fuel improvement. These are predicted
-ideal-model results, not a global-optimality or flight-robustness guarantee.
+Better/worse counts are over cases where both the method and FRG are feasible
+(126 for learned only, 149 otherwise). The checker accepted 102 learned
+references (58 fuel improvements, 44 feasible recoveries). SCvx was adopted in
+199 cases. With a 100 m buffer, feasibility and switches are unchanged (197/200,
+199) and the median saving versus FRG is 6.88 m/s instead of 6.91 m/s. These are
+predicted ideal-model results, not a global-optimality guarantee; see
+`thrust_error.py` for execution errors.
 
 ## SCvx recovery
 
@@ -236,4 +278,4 @@ use its stored feasibility label as a validated fallback certificate.
 
 ## Scope
 
-The tests supply the disturbed state directly and assume ideal thrust. Angles-only navigation is assessed by filter covariance rather than a closed-loop estimator. The main four-way comparison uses FRG fallback and an assumed SCvx arrival budget. The historical interim script still models a 108 ms PSO delay and solves PSO after the provisional burn. Neither finite-budget PSO nor the SCvx-style implementation certifies a global optimum. Report fuel together with terminal error, point-wise and passive safety, burn limits, and navigation uncertainty.
+The tests supply the true disturbed state. The main comparison assumes ideal thrust; `thrust_error.py` evaluates execution errors. Angles-only navigation is assessed by filter covariance rather than a closed-loop estimator. The main four-way comparison uses FRG fallback and an assumed SCvx arrival budget. The historical interim script still models a 108 ms PSO delay and solves PSO after the provisional burn. Neither finite-budget PSO nor the SCvx-style implementation certifies a global optimum. Report fuel together with terminal error, point-wise and passive safety, burn limits, and navigation uncertainty.
